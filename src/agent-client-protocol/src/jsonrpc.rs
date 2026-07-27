@@ -5588,12 +5588,10 @@ pub(crate) async fn write_line<W>(writer: &mut W, line: String) -> std::io::Resu
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
-    use futures::AsyncWriteExt as _;
-
     let mut bytes = line.into_bytes();
     bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+    crate::util::write_all_retrying(writer, &bytes).await?;
+    crate::util::flush_retrying(writer).await
 }
 
 impl<OB, IB, R: Role> ConnectTo<R> for ByteStreams<OB, IB>
