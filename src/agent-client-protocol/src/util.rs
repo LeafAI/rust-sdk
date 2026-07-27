@@ -8,6 +8,97 @@ use futures::{
 mod typed;
 pub use typed::{MatchDispatch, MatchDispatchFrom, TypeNotification};
 
+/// Maximum number of times [`write_all_retrying`] will retry a transient
+/// `WouldBlock` error before giving up and returning it to the caller.
+const WRITE_RETRY_MAX_ATTEMPTS: u32 = 20;
+
+/// Initial backoff delay between retries in [`write_all_retrying`].
+const WRITE_RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Upper bound on the backoff delay in [`write_all_retrying`].
+const WRITE_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Writes an entire buffer to an [`futures::AsyncWrite`], transparently
+/// retrying transient `WouldBlock` (`EAGAIN`/`EWOULDBLOCK`) errors instead of
+/// propagating them as a fatal transport failure.
+///
+/// Non-blocking file descriptors — such as a pipe whose peer has stopped
+/// reading momentarily, or stdio wrapped for readiness-based polling — can
+/// return `WouldBlock` from a write even though the writer is healthy and
+/// will happily accept the same bytes moments later once the peer drains
+/// its buffer. Previously this error was propagated straight out of the
+/// transport task, which then bubbled all the way up through
+/// `Connection::spawn` and terminated the entire JSON-RPC connection (and
+/// often the hosting process) even though nothing was actually wrong with
+/// the connection.
+///
+/// This function retries with a short, capped exponential backoff up to a
+/// bounded number of attempts. If the error persists beyond that (i.e. the
+/// pipe is genuinely broken, not just momentarily full), the error is
+/// returned so callers still fail loudly on real transport failures.
+pub(crate) async fn write_all_retrying<W>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()>
+where
+    W: futures::AsyncWrite + Unpin + ?Sized,
+{
+    use futures::AsyncWriteExt;
+
+    let mut backoff = WRITE_RETRY_INITIAL_BACKOFF;
+
+    for attempt in 0..=WRITE_RETRY_MAX_ATTEMPTS {
+        match writer.write_all(bytes).await {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    && attempt < WRITE_RETRY_MAX_ATTEMPTS =>
+            {
+                tracing::debug!(
+                    attempt,
+                    backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                    "Transient WouldBlock writing to transport, retrying"
+                );
+                async_io::Timer::after(backoff).await;
+                backoff = (backoff * 2).min(WRITE_RETRY_MAX_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    unreachable!("loop always returns before exhausting its range")
+}
+
+/// Flushes an [`futures::AsyncWrite`], transparently retrying transient
+/// `WouldBlock` errors. See [`write_all_retrying`] for why this is
+/// necessary.
+pub(crate) async fn flush_retrying<W>(writer: &mut W) -> std::io::Result<()>
+where
+    W: futures::AsyncWrite + Unpin + ?Sized,
+{
+    use futures::AsyncWriteExt;
+
+    let mut backoff = WRITE_RETRY_INITIAL_BACKOFF;
+
+    for attempt in 0..=WRITE_RETRY_MAX_ATTEMPTS {
+        match writer.flush().await {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    && attempt < WRITE_RETRY_MAX_ATTEMPTS =>
+            {
+                tracing::debug!(
+                    attempt,
+                    backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                    "Transient WouldBlock flushing transport, retrying"
+                );
+                async_io::Timer::after(backoff).await;
+                backoff = (backoff * 2).min(WRITE_RETRY_MAX_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    unreachable!("loop always returns before exhausting its range")
+}
+
 /// Cast from `N` to `M` by serializing/deserialization to/from JSON.
 pub fn json_cast<N, M>(params: N) -> Result<M, crate::Error>
 where
@@ -180,5 +271,154 @@ where
                 // No futures were pending, shouldn't happen since we checked is_empty
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod write_all_retrying_tests {
+    use super::{WRITE_RETRY_MAX_ATTEMPTS, write_all_retrying};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    /// A fake `AsyncWrite` that fails with `WouldBlock` for a fixed number of
+    /// attempts before succeeding (or fails forever if `fail_forever` is set),
+    /// simulating a non-blocking pipe whose buffer is temporarily full.
+    struct FlakyWriter {
+        remaining_would_block: usize,
+        fail_forever: bool,
+        written: Arc<Mutex<Vec<u8>>>,
+        attempts: Arc<Mutex<u32>>,
+    }
+
+    impl futures::AsyncWrite for FlakyWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            *self.attempts.lock().unwrap() += 1;
+            if self.fail_forever || self.remaining_would_block > 0 {
+                if !self.fail_forever {
+                    self.remaining_would_block -= 1;
+                }
+                return Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)));
+            }
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn succeeds_immediately_when_writer_is_healthy() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(0));
+        let mut writer = FlakyWriter {
+            remaining_would_block: 0,
+            fail_forever: false,
+            written: written.clone(),
+            attempts: attempts.clone(),
+        };
+
+        write_all_retrying(&mut writer, b"hello\n").await.unwrap();
+
+        assert_eq!(&*written.lock().unwrap(), b"hello\n");
+        assert_eq!(*attempts.lock().unwrap(), 1);
+    }
+
+    /// This is the regression test for the bug: a transient `WouldBlock`
+    /// (the `os error 11` / EAGAIN condition seen in production when a pipe
+    /// buffer fills up) must be retried rather than propagated as a fatal
+    /// transport error.
+    #[tokio::test]
+    async fn recovers_from_transient_would_block() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(0));
+        let mut writer = FlakyWriter {
+            remaining_would_block: 3,
+            fail_forever: false,
+            written: written.clone(),
+            attempts: attempts.clone(),
+        };
+
+        write_all_retrying(&mut writer, b"hello\n").await.unwrap();
+
+        assert_eq!(&*written.lock().unwrap(), b"hello\n");
+        assert_eq!(*attempts.lock().unwrap(), 4);
+    }
+
+    /// A write that never stops returning `WouldBlock` (a genuinely broken
+    /// pipe/fd, not just momentary backpressure) must still surface as an
+    /// error instead of retrying forever.
+    #[tokio::test]
+    async fn gives_up_and_returns_error_when_persistently_blocked() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(0));
+        let mut writer = FlakyWriter {
+            remaining_would_block: 0,
+            fail_forever: true,
+            written: written.clone(),
+            attempts: attempts.clone(),
+        };
+
+        let result = write_all_retrying(&mut writer, b"hello\n").await;
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(*attempts.lock().unwrap(), WRITE_RETRY_MAX_ATTEMPTS + 1);
+    }
+
+    /// Non-`WouldBlock` errors (e.g. a genuinely broken pipe) must not be
+    /// retried at all and should propagate on the first attempt.
+    #[tokio::test]
+    async fn does_not_retry_non_would_block_errors() {
+        struct BrokenPipeWriter {
+            attempts: Arc<Mutex<u32>>,
+        }
+
+        impl futures::AsyncWrite for BrokenPipeWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                *self.attempts.lock().unwrap() += 1;
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let attempts = Arc::new(Mutex::new(0));
+        let mut writer = BrokenPipeWriter {
+            attempts: attempts.clone(),
+        };
+
+        let result = write_all_retrying(&mut writer, b"hello\n").await;
+
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(*attempts.lock().unwrap(), 1);
     }
 }
